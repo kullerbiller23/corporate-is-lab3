@@ -10,6 +10,7 @@
 - Django 6.1.4
 - Django REST Framework 3.18.3
 - `django-environ` 0.14.0 — чтение и типизация переменных окружения
+- `django-debug-toolbar` 9.0.0 — панель отладки SQL только в dev-окружении
 - PostgreSQL 16 (`postgres:16` в Docker), Docker Compose
 - `psycopg2-binary` 2.9.13
 - Git и GitHub
@@ -26,6 +27,9 @@
 - Стандартная таблица `auth_user` заменена на `accounts_user`; сотрудники и отделы восстановлены из fixture.
 - Два пользователя привязаны к разным карточкам сотрудников; для обычного пользователя `manager` прав администратора нет.
 - REST API для `employees` и `departments` из лабораторной №2 сохранён и работает.
+- Настроено логирование через `LOGGING`: создание сотрудника пишется с уровнем `INFO`, удаление — с уровнем `WARNING`; общий уровень приложения задаётся переменной `LOG_LEVEL`.
+- `django-debug-toolbar` подключён только в `config/settings/dev.py`; страницы dev-сервера содержат панель, в prod её нет.
+- Устранён N+1 в `GET /api/employees/`: в сериализатор добавлено поле `department_name`, а `EmployeeViewSet.queryset` использует `select_related('department')`. На 13 сотрудниках число SQL-запросов уменьшилось с **14 до 1**.
 
 ## Структура проекта
 
@@ -34,8 +38,8 @@ corporate-is-lab3/
 ├── config/
 │   ├── settings/
 │   │   ├── __init__.py
-│   │   ├── base.py          # общие настройки, чтение .env через django-environ
-│   │   ├── dev.py           # DEBUG=True, localhost/127.0.0.1, console email
+│   │   ├── base.py          # общие настройки, .env, LOGGING
+│   │   ├── dev.py           # DEBUG=True, debug toolbar, SQL-лог закомментирован
 │   │   └── prod.py          # DEBUG=False, ALLOWED_HOSTS и security-настройки
 │   ├── asgi.py              # по умолчанию config.settings.prod
 │   ├── wsgi.py              # по умолчанию config.settings.prod
@@ -66,8 +70,8 @@ corporate-is-lab3/
 
 | Файл | Назначение | Отличия |
 |---|---|---|
-| `config/settings/base.py` | общая конфигурация | `DEBUG=False`, пустой `ALLOWED_HOSTS`, чтение `.env`, БД из `DATABASE_URL` |
-| `config/settings/dev.py` | локальная разработка | `DEBUG=True`, `ALLOWED_HOSTS=['localhost','127.0.0.1']`, письма выводятся в консоль |
+| `config/settings/base.py` | общая конфигурация | `DEBUG=False`, пустой `ALLOWED_HOSTS`, чтение `.env`, БД из `DATABASE_URL`, `LOG_LEVEL` и `LOGGING` |
+| `config/settings/dev.py` | локальная разработка | `DEBUG=True`, `ALLOWED_HOSTS=['localhost','127.0.0.1']`, console-письма, debug toolbar, `INTERNAL_IPS=['127.0.0.1']` |
 | `config/settings/prod.py` | продакшен | `DEBUG=False`, `ALLOWED_HOSTS` из окружения, HTTPS/HSTS/secure-cookies, `CSRF_TRUSTED_ORIGINS` |
 
 Точки входа: `manage.py` использует `config.settings.dev`, а `config/wsgi.py` и `config/asgi.py` — `config.settings.prod`. Проверить prod-настройки без запуска сервера:
@@ -79,6 +83,8 @@ python manage.py check --deploy --settings=config.settings.prod
 Если переменная `ALLOWED_HOSTS` не задана, prod-настройки сразу падают с `ImproperlyConfigured: Set the ALLOWED_HOSTS environment variable`. Это ожидаемо: конфигурация должна быть полной до старта.
 
 Особенность Django 6.1: стартовый шаблон содержит `MAILERS` с console-бэкендом. Этот dev-бэкенд вынесен в `dev.py`; в `base.py`/`prod.py` он не задан, поэтому `check --deploy` не выдаёт `mail.E001` и использует production-ready SMTP по умолчанию.
+
+В `dev.py` также подключаются `debug_toolbar` и его middleware; в `prod.py` этих настроек нет. Маршруты `debug_toolbar_urls()` добавляются в `config/urls.py` только при наличии `debug_toolbar` в `INSTALLED_APPS`. Блок SQL-логирования `django.db.backends` в `dev.py` оставлен закомментированным: он полезен для разовой отладки, но слишком шумен для повседневной работы.
 
 ## Переменные окружения
 
@@ -95,6 +101,7 @@ Copy-Item .env.example .env
 | `ALLOWED_HOSTS` | `localhost,127.0.0.1` | список хостов для prod-настроек |
 | `DB_CONN_MAX_AGE` | `60` | сколько секунд держать соединение с БД (по умолчанию 60) |
 | `CSRF_TRUSTED_ORIGINS` | `http://localhost,http://127.0.0.1` | доверенные origins для CSRF (prod) |
+| `LOG_LEVEL` | `INFO` | уровень логгера `employees` (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`); по умолчанию `INFO` |
 
 Пример `.env.example` (в репозитории лежат только образцы, не реальные секреты):
 
@@ -104,6 +111,7 @@ DATABASE_URL=postgres://user:password@host:5432/dbname
 ALLOWED_HOSTS=example.com
 DB_CONN_MAX_AGE=60
 CSRF_TRUSTED_ORIGINS=https://example.com
+LOG_LEVEL=INFO
 ```
 
 Секретный ключ в `.env` можно заключить в одинарные кавычки: `django-environ` их снимает, а Docker Compose не пытается подставлять `$`-символы из значения. Реальный `.env` в Git не коммитится.
@@ -217,7 +225,7 @@ Employee.objects.filter(user__isnull=False)
 | `Employee` | `hired_at` | `DateField` | дата приёма |
 | `Employee` | `department` | `ForeignKey(Department, on_delete=PROTECT, related_name='employees')` | отдел, поле обязательно |
 
-`Department` имеет `ordering=['name']` и русские `verbose_name`. В локальной базе после восстановления: 3 сотрудника (id 1, 3, 4), 2 отдела (id 1 «Отдел продаж», id 2 «Отдел маркетинга»).
+`Department` имеет `ordering=['name']` и русские `verbose_name`. После восстановления из fixture в базе было 3 сотрудника (id 1, 3, 4); затем для воспроизведения N+1 добавлено 10 тестовых сотрудников (id 7–16, «Тестовый сотрудник 0…9», по 5 в каждый отдел). Итого в локальной базе **13 сотрудников** и 2 отдела: «Отдел продаж» (8 сотрудников) и «Отдел маркетинга» (5 сотрудников). Временные записи «Лог-тест INFO» и «Лог-тест WARNING» создавались и удалялись при проверке логирования и в итоговых данных отсутствуют.
 
 ## REST API
 
@@ -232,7 +240,20 @@ Employee.objects.filter(user__isnull=False)
 | POST | `/api/departments/` | создать отдел |
 | GET / PUT / PATCH / DELETE | `/api/departments/<id>/` | получение, изменение, удаление |
 
-`EmployeeSerializer` содержит `id`, `full_name`, `position`, `hired_at`, `department`. Поле `department` обязательно. `DepartmentSerializer` содержит `id`, `name`, `description`. Реализованы `ModelViewSet` и `DefaultRouter`; в браузере доступен browsable API.
+`EmployeeSerializer` содержит `id`, `full_name`, `position`, `hired_at`, `department`, `department_name`. Поле `department` обязательно; `department_name` — строка только для чтения, имя отдела из связанной модели. `DepartmentSerializer` содержит `id`, `name`, `description`. Реализованы `ModelViewSet` и `DefaultRouter`; в браузере доступен browsable API.
+
+Пример ответа `GET /api/employees/1/` (после добавления `department_name`):
+
+```json
+{
+  "id": 1,
+  "full_name": "Смирнова Анна Ивановна",
+  "position": "Ведущий менеджер",
+  "hired_at": "2023-03-15",
+  "department": 1,
+  "department_name": "Отдел продаж"
+}
+```
 
 Примеры запросов:
 
@@ -264,6 +285,139 @@ docker compose exec db psql -U corporate_is -d corporate_is -c "\dt"
 docker compose exec db psql -U corporate_is -d corporate_is -c "SELECT id, username, phone, employee_id, is_staff, is_superuser FROM accounts_user ORDER BY id;"
 ```
 
+## Логирование и отладка
+
+### Настройка `LOGGING` и `LOG_LEVEL`
+
+В конце `config/settings/base.py`:
+
+```python
+LOG_LEVEL = env('LOG_LEVEL', default='INFO')
+
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'formatters': {
+        'verbose': {
+            'format': '{asctime} [{levelname}] {name}: {message}',
+            'style': '{',
+        },
+    },
+    'handlers': {
+        'console': {
+            'class': 'logging.StreamHandler',
+            'formatter': 'verbose',
+        },
+    },
+    'root': {'handlers': ['console'], 'level': 'WARNING'},
+    'loggers': {
+        'django': {'handlers': ['console'], 'level': 'INFO', 'propagate': False},
+        'employees': {'handlers': ['console'], 'level': LOG_LEVEL, 'propagate': False},
+    },
+}
+```
+
+Логи выводятся в консоль (в контейнере их будет собирать инфраструктура), формат содержит время, уровень, имя логгера и сообщение. `disable_existing_loggers=False` не отключает уже созданные логгеры библиотек. `propagate=False` не даёт сообщению продублироваться через родительский логгер. Уровень логгера `employees` (и его дочерних вроде `employees.views`) меняется переменной `LOG_LEVEL`.
+
+В `employees/views.py` добавлены:
+
+```python
+import logging
+
+logger = logging.getLogger(__name__)
+
+class EmployeeViewSet(viewsets.ModelViewSet):
+    queryset = Employee.objects.select_related('department')
+    serializer_class = EmployeeSerializer
+
+    def perform_create(self, serializer):
+        employee = serializer.save()
+        logger.info(
+            'Создан сотрудник %s (id=%s), пользователь: %s',
+            employee.full_name, employee.id, self.request.user,
+        )
+
+    def perform_destroy(self, instance):
+        logger.warning(
+            'Удалён сотрудник %s (id=%s), пользователь: %s',
+            instance.full_name, instance.id, self.request.user,
+        )
+        instance.delete()
+```
+
+Параметры передаются через `%s` и отдельные аргументы, а не через f-строку: сообщение форматируется только при реальном выводе. `DepartmentViewSet` не менялся.
+
+Проверено через HTTP (`POST` и `DELETE` временного сотрудника) на реальном `runserver`:
+
+```text
+2026-12-19 13:07:34,885 [INFO] employees.views: Создан сотрудник Лог-тест INFO (id=5), пользователь: AnonymousUser
+2026-12-19 13:07:34,929 [WARNING] employees.views: Удалён сотрудник Лог-тест INFO (id=5), пользователь: AnonymousUser
+```
+
+При `LOG_LEVEL=WARNING` сообщение `INFO` о создании исчезло, а `WARNING` об удалении осталось:
+
+```powershell
+$env:LOG_LEVEL = 'WARNING'
+python manage.py runserver
+# после проверки:
+Remove-Item Env:LOG_LEVEL
+```
+
+`AnonymousUser` в логе — нормально: аутентификация DRF будет настроена в следующем блоке курса.
+
+### Отладка SQL-запросов
+
+Временно в `config/settings/dev.py` включался логгер `django.db.backends` с уровнем `DEBUG` (Django выводит SQL только при `DEBUG=True`). После открытия `/api/employees/` в консоли были видны запросы, например:
+
+```sql
+SELECT "employees_employee"."id", "employees_employee"."full_name", ...
+FROM "employees_employee"
+ORDER BY "employees_employee"."full_name" ASC
+```
+
+После проверки блок закомментирован, чтобы не засорять вывод. Раскомментировать его нужно только для разовой отладки.
+
+### Django Debug Toolbar
+
+`django-debug-toolbar==9.0.0` установлен и подключён только в `config/settings/dev.py`:
+
+```python
+INSTALLED_APPS += ['debug_toolbar']
+MIDDLEWARE.insert(0, 'debug_toolbar.middleware.DebugToolbarMiddleware')
+INTERNAL_IPS = ['127.0.0.1']
+```
+
+В `config/urls.py` маршруты панели добавляются условно:
+
+```python
+if 'debug_toolbar' in settings.INSTALLED_APPS:
+    from debug_toolbar.toolbar import debug_toolbar_urls
+    urlpatterns += debug_toolbar_urls()
+```
+
+Панель появляется справа на HTML-страницах dev-сервера (`djdt` / `__debug__` в ответе, вкладка SQL). В `config.settings.prod` `debug_toolbar` отсутствует, `check --deploy` остаётся чистым.
+
+### N+1: воспроизведение и исправление
+
+После добавления 10 тестовых сотрудников в `/api/employees/` возвращается 13 записей. В `EmployeeSerializer` добавлено поле:
+
+```python
+department_name = serializers.CharField(
+    source='department.name', read_only=True, allow_null=True
+)
+```
+
+Поле `department_name` вычисляется из связанного отдела. Замер для `GET /api/employees/` проводился через `CaptureQueriesContext`; `similar` и `duplicated` подсчитаны по тем же правилам, что в SQL-панели debug toolbar.
+
+| Состояние `EmployeeViewSet.queryset` | Всего SQL-запросов | similar | duplicated |
+|---|---:|---:|---:|
+| `Employee.objects.all()` — до исправления | **14** | 13 | 13 |
+| `Employee.objects.select_related('department')` — после исправления | **1** | 0 | 0 |
+
+Почему 14: один запрос получает список 13 сотрудников и ещё 13 отдельных запросов догружают отдел для каждого сотрудника. Из них 8 одинаковых запросов отдела с `id=1` и 5 одинаковых с `id=2`, поэтому duplicated = 13. После `select_related('department')` Django делает один SQL с `JOIN` и сразу получает поля отдела; запросов снова 1, повторов нет.
+
+`select_related` подходит для `ForeignKey`/`OneToOneField` (один запрос с JOIN). `prefetch_related` нужен для обратных связей и `ManyToManyField`: он делает отдельный запрос с `WHERE ... IN (...)`, а объединение выполняет Python.
+
 ## Остановка
 
 ```powershell
@@ -276,6 +430,17 @@ docker compose down
 
 Каждая часть лабораторной выполняется в отдельной feature-ветке и вливается в `main` через Pull Request со squash-merge:
 
-- `feature/settings-split` → PR №1: разделение настроек на `base/dev/prod`, переменные окружения, `django-environ`, security-настройки prod.
-- `feature/custom-user` → PR №2: приложение `accounts`, модель `User`, `AUTH_USER_MODEL`, admin, пересоздание базы, восстановление fixture.
-- `feature/logging` → PR №3: логирование, debug toolbar, исправление N+1.
+- `feature/settings-split` → [PR №1](https://github.com/kullerbiller23/corporate-is-lab3/pull/1): разделение настроек на `base/dev/prod`, переменные окружения, `django-environ`, security-настройки prod.
+- `feature/custom-user` → [PR №2](https://github.com/kullerbiller23/corporate-is-lab3/pull/2): приложение `accounts`, модель `User`, `AUTH_USER_MODEL`, admin, пересоздание базы, восстановление fixture.
+- `feature/logging` → [PR №3](https://github.com/kullerbiller23/corporate-is-lab3/pull/3): логирование, debug toolbar, исправление N+1.
+
+Все ветки после squash-merge удалены и локально, и на GitHub.
+
+## Краткие ответы на контрольные вопросы
+
+1. **Что будет при `DEBUG=True` в продакшене?** При ошибке Django покажет техническую страницу: traceback, фрагменты исходного кода, локальные переменные, параметры запроса, заголовки и значения настроек. Посторонний может увидеть `SECRET_KEY`, параметры БД, персональные данные из переменных, структуру кода и узнать пути для атаки. Поэтому в `prod.py` `DEBUG=False`, а подробности ошибок должны попадать только в защищённые логи.
+2. **Почему `SECRET_KEY` перегенерирован?** Старый ключ был захардкожен в `settings.py` и попал в историю Git. Удаление строки из файла не стирает коммиты; ключ надо считать скомпрометированным. Новый ключ генерируется заново и хранится только в окружении.
+3. **Зачем разные точки входа?** `manage.py` — инструмент разработчика, ему удобно по умолчанию брать `dev.py` с `DEBUG=True`. `wsgi.py`/`asgi.py` — боевые точки входа, они по умолчанию используют безопасный `prod.py`. Запуск management-команды с prod-настройками: `python manage.py check --deploy --settings=config.settings.prod` (либо задать `DJANGO_SETTINGS_MODULE=config.settings.prod`).
+4. **Почему кастомную модель пользователя заводят сразу?** Встроенные миграции `auth` и `admin` зависят от `AUTH_USER_MODEL`. Если `auth_user` уже создана и миграции применены, их история не соответствует новому графу зависимостей: возникает `InconsistentMigrationHistory`. Переносить данные и связи приходится вручную, поэтому модель пользователя стоит определять до первых миграций. Мы специально увидели эту ошибку и пересоздали учебную базу.
+5. **`select_related` и `prefetch_related`.** `select_related` делает один SQL с `JOIN` для `ForeignKey`/`OneToOneField`. `prefetch_related` выполняет отдельный запрос с `IN` и собирает объекты в Python; он нужен для обратных связей и `ManyToManyField`. Чтобы вывести список отделов и сотрудников каждого отдела, нужен `prefetch_related('employees')` на выборке `Department` (обратная связь от `Employee.department`). Это два запроса: отделы и сотрудники.
+6. **Почему логи в консоль?** Контейнер может быть пересоздан или масштабирован, а файл внутри его слоя исчезнет вместе с ним; централизованный сборщик читает stdout/stderr контейнеров (Docker/Kubernetes), хранит, ротирует и объединяет логи всех реплик. Приложение не должно само управлять файлами и томами для логов.
